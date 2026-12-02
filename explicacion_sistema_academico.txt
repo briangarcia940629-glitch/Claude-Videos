@@ -1,0 +1,144 @@
+GUIA PARA EXPONER: SISTEMA DE GESTION DE DATOS ACADEMICOS
+Colegio San Juan Bautista de la Salle (Breña)
+==========================================================
+
+1. QUE ES
+---------
+Aplicacion de escritorio donde los docentes registran notas, los estudiantes las consultan y el administrador gestiona las cuentas.
+- Lenguaje: Python con programacion orientada a objetos (POO)
+- Interfaz: Tkinter
+- Base de datos: SQL Server, conectada con pyodbc
+- Arquitectura: MVC (Modelo, Vista, Controlador)
+
+
+2. ARQUITECTURA MVC (LA IDEA CENTRAL)
+-------------------------------------
+Usuario -> VISTA (vista.py) -> CONTROLADOR (controlador.py) -> MODELO (modelo.py) -> BD (Conexion_SQL.py + SQL Server)
+La vista se actualiza con lo que devuelve el controlador.
+
+- vista.py       : lo que ve el usuario (login, registro, paneles, cuadricula de notas tipo Excel). Sin logica de negocio.
+- controlador.py : intermediario. Recibe los clics, comprueba permisos, llama al modelo y ordena a la vista actualizarse.
+- modelo.py      : reglas de negocio (validaciones, promedios, usuarios, notas).
+- Conexion_SQL.py: acceso a datos (conexion con SQL Server y transacciones).
+- main.py        : arranque; crea la conexion, el servicio, la vista y el controlador y los une.
+
+Ventaja: cada capa se cambia o se prueba sin tocar las demas. El controlador ni siquiera importa tkinter, asi que se puede probar con una vista falsa.
+
+
+3. RECORRIDO POR ARCHIVO
+------------------------
+main.py (el arranque)
+  1. Configura el log (sistema_academico.log).
+  2. Crea ServicioAcademico(ConexionBD()).
+  3. Siembra datos de demostracion: sembrar_datos_demo() y sembrar_salones().
+  4. Crea la ventana, la Vista y el Controlador, muestra el login y arranca el mainloop().
+  Si SQL Server falla, muestra un mensaje de error en vez de cerrarse con una traza.
+
+modelo.py (el corazon)
+  - Constantes: nota de 0 a 20, aprobatoria desde 11, 4 bimestres y 5 evaluaciones por bimestre
+    (Practica 1, Practica 2, Trabajo grupal, Examen mensual, Examen bimestral).
+  - Entidades: dataclass inmutables (frozen=True). Estudiante HEREDA de Persona (herencia).
+    Tambien FilaSalon, NotasBimestre, Usuario y Calificacion.
+  - Validaciones: validar_nota, validar_codigo, validar_grado, etc. Limpian el dato o lanzan ErrorValidacion.
+    La nota acepta coma o punto y se rechaza si no esta entre 0 y 20.
+  - Promedio ponderado (promedio_de): pesos 15%, 15%, 15%, 25% y 30%. Si faltan casillas, el peso se reparte
+    entre las que si tienen nota. Usa Decimal y ROUND_HALF_UP porque el round() de Python redondea al par mas
+    cercano (redondeo bancario) y daria resultados inesperados.
+  - ServicioAcademico (clase principal):
+      * autenticar: mismo mensaje de error si falla usuario o clave, para no revelar que usuarios existen.
+      * registrar_estudiante, registrar_personal y registrarse.
+      * eliminar_usuario: no deja borrar la propia cuenta ni al ultimo administrador.
+      * matriz_salon: arma la cuadricula del salon.
+      * registrar_nota: UPDATE y, si no afecto ninguna fila, INSERT (upsert manual).
+      * eliminar_nota: dejar la casilla vacia ejecuta un DELETE.
+      * generar_libreta: arma la libreta en texto.
+
+seguridad.py
+  Las contraseñas NUNCA se guardan en texto plano. Se usa PBKDF2-HMAC-SHA256 con 120 000 iteraciones y una sal
+  aleatoria de 16 bytes por usuario. La verificacion usa hmac.compare_digest (tiempo constante, evita ataques
+  por temporizacion).
+
+excepciones.py
+  Jerarquia propia con ErrorAplicacion como base: ErrorValidacion, ErrorAutenticacion, ErrorDuplicado,
+  ErrorNoEncontrado y ErrorBaseDatos. Los mensajes se muestran tal cual al usuario.
+
+controlador.py
+  - Decorador @protegido: envuelve cada metodo. Error esperado -> muestra su mensaje. Error inesperado -> lo
+    registra en el log y la app sigue viva. Ejemplo de decoradores y robustez.
+  - Permisos por rol: _exigir_admin() y _exigir_docente(). Aunque alguien alterara la interfaz, el controlador
+    rechazaria la accion.
+  - guardar_celda (flujo principal): si la casilla tiene texto guarda la nota; si esta vacia la elimina.
+    Luego recalcula la fila y actualiza la vista.
+
+generador.py
+  Genera nombres y apellidos aleatorios con formato «Apellido1 Apellido2, Nombres». clave_orden quita las tildes
+  para que el orden alfabetico sea correcto (Cardenas antes que Castillo). Usa random.Random(semilla), asi cada
+  salon genera siempre los mismos alumnos.
+
+Conexion_SQL.py
+  - Patron Singleton (__new__): una sola conexion.
+  - Prueba los drivers ODBC del mas moderno al mas antiguo (18, 17, 13, Native Client, generico).
+  - sesion() es un context manager: commit si todo sale bien, rollback si hay error.
+  - Clases Fila y Resultado: permiten leer por nombre (fila["usuario"]) o por posicion.
+  - Ejecuta base_datos.sql dividido en bloques por GO: la estructura siempre, los datos iniciales solo si la
+    base esta vacia.
+
+base_datos.sql
+  - Tablas: usuarios, administradores, docentes, estudiantes, cursos, configuracion y notas_evaluacion
+    (una fila por casilla con nota: alumno, curso, bimestre, tipo, nota).
+  - Vistas: vista_notas_bimestre y vista_promedios_curso.
+  - Triggers: uno borra la cuenta al borrar un estudiante; otro impide quitar al ultimo administrador. La regla
+    tambien se protege en la base de datos, no solo en Python.
+
+vista.py
+  - Clases reutilizables: Tabla y Formulario.
+  - Paneles: PanelLogin, PanelRegistro, PanelAdministrador, PanelDocente y PanelEstudiante.
+  - Cuadricula: hoja tipo Excel. Se escribe en la casilla y al pulsar Enter, flechas, Tab o cambiar de casilla
+    se guarda en SQL Server. El promedio sale en rojo si es menor a 11.
+
+
+4. LOS TRES ROLES
+-----------------
+- Administrador: crea docentes y otros administradores, elimina usuarios y restablece contraseñas.
+- Docente: pantalla unica con selectores (nivel, grado, seccion, curso, bimestre); edita notas, agrega o
+  elimina alumnos y exporta libretas.
+- Estudiante: solo consulta sus notas, promedios por curso y promedio general.
+Los administradores no pueden crearse desde «Registrarse», solo desde el panel de administrador.
+
+
+5. CONCEPTOS DE PROGRAMACION PARA DESTACAR
+------------------------------------------
+1. POO: clases, herencia (Persona -> Estudiante), dataclass y encapsulamiento.
+2. Patrones: MVC, Singleton y context manager.
+3. Seguridad: hash con sal, comparacion en tiempo constante, consultas parametrizadas (?) contra inyeccion SQL
+   y mensaje de login generico.
+4. Manejo de errores: excepciones propias y un decorador central.
+5. Base de datos: claves, restricciones, vistas, triggers y transacciones.
+6. Calidad: pruebas.py con 60 pruebas sobre una base aparte que se crea y se borra sola.
+
+
+6. DEMOSTRACION EN VIVO
+-----------------------
+1. Ingresar como admin / Admin2026 y mostrar la gestion de cuentas.
+2. Ingresar como docente1 / Docente2026, elegir un salon, escribir una nota y ver como se recalcula el
+   promedio. Luego borrar la nota con la casilla vacia.
+3. Ingresar como DEMO001 / Estudiante2026 y mostrar la vista del estudiante.
+
+
+7. PREGUNTAS QUE TE PUEDEN HACER
+--------------------------------
+- ¿Por que MVC? Para separar responsabilidades: se cambia la interfaz sin tocar la logica ni la base de datos.
+- ¿Como protegen las contraseñas? PBKDF2, sal unica por usuario y 120 000 iteraciones. Nunca se guarda la clave
+  original.
+- ¿Que pasa si se ingresa una nota de 25? validar_nota lanza ErrorValidacion, @protegido lo captura y la vista
+  muestra el mensaje.
+- ¿Por que Decimal y no float? Para evitar errores de redondeo en los promedios.
+- ¿Como se evita la inyeccion SQL? Todas las consultas usan parametros (?).
+
+
+8. DOS DETALLES A TENER EN CUENTA
+---------------------------------
+- El README dice que el promedio del bimestre es el promedio simple de las casillas con nota, pero el codigo
+  usa un promedio PONDERADO (15/15/15/25/30). Si te preguntan, explica el ponderado: es lo que hace el codigo.
+- Requisitos: Windows con SQL Server LocalDB, un driver ODBC y "pip install pyodbc". No funciona en Google
+  Colab. Si vas a demostrarlo, pruebalo antes en el equipo de la exposicion.
